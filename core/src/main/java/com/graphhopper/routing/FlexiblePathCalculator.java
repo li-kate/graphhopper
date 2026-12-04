@@ -81,7 +81,11 @@ public class FlexiblePathCalculator implements PathCalculator {
         // edges so the edge weight calculated then will be different to the one we used when calculating the route
         queryGraph.clearUnfavoredStatus();
 
-        if (paths.isEmpty())
+        // An empty path list is normally an invariant violation. The one legitimate exception is the
+        // alternative-route EV threshold filter (alternative_route.ev + ev_max/ev_min), which can
+        // reject every alternative including the best path. In that case let the empty list flow up
+        // to Router.routeAlt, which turns it into a proper "no route found" response.
+        if (paths.isEmpty() && !algoOpts.getHints().has("alternative_route.ev"))
             throw new IllegalStateException("Path list was empty for " + from + " -> " + to);
         if (algo.getVisitedNodes() >= algoOpts.getMaxVisitedNodes())
             throw new MaximumNodesExceededException("No path found due to maximum nodes exceeded " + algoOpts.getMaxVisitedNodes(), algoOpts.getMaxVisitedNodes());

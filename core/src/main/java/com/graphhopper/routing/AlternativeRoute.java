@@ -125,19 +125,19 @@ public class AlternativeRoute extends AStarBidirection implements RoutingAlgorit
     private final double evMin;
 
     /**
-     * Hint carrying the edges of a route returned by a previous GraphHopper call (e.g. the shortest
-     * route) that candidate alternatives should be compared against. Format: a comma-separated list
-     * of edge ids, e.g. "12,45,998". The comparison uses the same metric and threshold
-     * ({@link #maxDistanceShareFactor}) as {@link #isTooSimilarByDistance}. The edge ids must come
-     * from the same graph as this query. Empty/absent disables the comparison.
+     * Hint carrying the base-graph edge ids of a route from a previous GraphHopper call (the
+     * shortest/reference route), comma-separated, e.g. "12,45,998". A candidate alternative is
+     * rejected only when its base-graph edge-id set is IDENTICAL to this set (same edges) - i.e. it
+     * is the reference route again. A candidate that differs by even one edge is allowed regardless
+     * of overlap. Empty/absent disables the check.
      */
     public static final String REFERENCE_EDGES = "alternative_route.reference_edges";
 
     /**
-     * The reference route (from a previous call) as an edge-id -> distance map plus its total
-     * distance, built once in the constructor. Null when no reference route was supplied.
+     * Base-graph edge ids of the reference route, parsed once from {@link #REFERENCE_EDGES}.
+     * Null when no reference route was supplied.
      */
-    private final EdgeSet referenceEdgeSet;
+    private final IntSet referenceEdgeIds;
 
     public AlternativeRoute(Graph graph, Weighting weighting, TraversalMode traversalMode, PMap hints) {
         super(graph, weighting, traversalMode);
@@ -159,7 +159,61 @@ public class AlternativeRoute extends AStarBidirection implements RoutingAlgorit
         this.evMax = hints.getDouble("alternative_route.ev_max", Double.NaN);
         this.evMin = hints.getDouble("alternative_route.ev_min", Double.NaN);
 
-        this.referenceEdgeSet = parseReferenceEdgeSet(graph, hints.getString(REFERENCE_EDGES, ""));
+        this.referenceEdgeIds = parseReferenceEdgeIds(graph, hints.getString(REFERENCE_EDGES, ""));
+    }
+
+    /**
+     * Parse the {@link #REFERENCE_EDGES} hint (comma-separated base-graph edge ids) into a set.
+     * Ids that are not real base-graph edges for this query (negative, out of range, or virtual
+     * edges from the previous call's snapped points) are ignored. Returns null when nothing usable
+     * was supplied.
+     */
+    private static IntSet parseReferenceEdgeIds(Graph graph, String refEdgesStr) {
+        if (refEdgesStr.isEmpty())
+            return null;
+        int edgeCount = graph.getEdges();
+        IntSet ids = new GHIntHashSet();
+        for (String token : refEdgesStr.split(",")) {
+            token = token.trim();
+            if (token.isEmpty())
+                continue;
+            int edgeId;
+            try {
+                edgeId = Integer.parseInt(token);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Invalid edge id in " + REFERENCE_EDGES + ": '" + token + "'");
+            }
+            if (edgeId < 0 || edgeId >= edgeCount)
+                continue;
+            ids.add(edgeId);
+        }
+        return ids.isEmpty() ? null : ids;
+    }
+
+    /**
+     * Base-graph edge ids of a path (virtual edges from snapped endpoints excluded, so the set is
+     * comparable to {@link #referenceEdgeIds}). Virtual edge ids are >= the base graph edge count.
+     */
+    private IntSet baseEdgeIds(Path path) {
+        int edgeCount = graph.getEdges();
+        IntSet ids = new GHIntHashSet();
+        for (EdgeIteratorState edge : path.calcEdges()) {
+            int id = edge.getEdge();
+            if (id >= 0 && id < edgeCount)
+                ids.add(id);
+        }
+        return ids;
+    }
+
+    /**
+     * True if the candidate path is the reference route again: its base-graph edge-id set is exactly
+     * equal to {@link #referenceEdgeIds}. A difference of even one edge returns false (allowed).
+     */
+    private boolean isSameAsReference(Path candidate) {
+        if (referenceEdgeIds == null)
+            return false;
+        IntSet candidateIds = baseEdgeIds(candidate);
+        return candidateIds.size() == referenceEdgeIds.size() && candidateIds.equals(referenceEdgeIds);
     }
 
     /**
@@ -221,9 +275,8 @@ public class AlternativeRoute extends AStarBidirection implements RoutingAlgorit
 
     /**
      * A route reduced to the only data the exact-edge share check needs: an edge-id -> distance
-     * (meters) map and the route's total distance. This gives already-accepted alternatives (built
-     * from a {@link Path} on the fly) and the reference route from a previous call (built once from
-     * edge ids, see {@link #REFERENCE_EDGES}) the same shape, so a single comparison method handles both.
+     * (meters) map and the route's total distance. Lets each already-accepted alternative be
+     * compared against a candidate with a single method.
      */
     private static final class EdgeSet {
         final Map<Integer, Double> edgeDistances;
@@ -247,40 +300,6 @@ public class AlternativeRoute extends AStarBidirection implements RoutingAlgorit
     }
 
     /**
-     * Parse the {@link #REFERENCE_EDGES} hint (comma-separated edge ids) into an {@link EdgeSet},
-     * looking up each edge's distance from the graph. Returns null when no reference route was given.
-     */
-    private static EdgeSet parseReferenceEdgeSet(Graph graph, String refEdgesStr) {
-        if (refEdgesStr.isEmpty())
-            return null;
-        Map<Integer, Double> edgeDistances = new HashMap<>();
-        double total = 0;
-        int edgeCount = graph.getEdges();
-        for (String token : refEdgesStr.split(",")) {
-            token = token.trim();
-            if (token.isEmpty())
-                continue;
-            int edgeId;
-            try {
-                edgeId = Integer.parseInt(token);
-            } catch (NumberFormatException e) {
-                throw new IllegalArgumentException("Invalid edge id in " + REFERENCE_EDGES + ": '" + token + "'");
-            }
-            // Ignore ids that are not real base-graph edges for this query. Virtual edges created
-            // for the previous call's snapped points are not guaranteed to exist here, and a stale
-            // id would otherwise throw from getEdgeIteratorState.
-            if (edgeId < 0 || edgeId >= edgeCount)
-                continue;
-            if (edgeDistances.containsKey(edgeId))
-                continue;
-            double dist = graph.getEdgeIteratorState(edgeId, Integer.MIN_VALUE).getDistance();
-            edgeDistances.put(edgeId, dist);
-            total += dist;
-        }
-        return edgeDistances.isEmpty() ? null : new EdgeSet(edgeDistances, total);
-    }
-
-    /**
      * Summed distance of the edges the candidate and {@code other} have in common (matched by edge
      * id) divided by the longer route's total distance. Distance is only the unit, not spatial
      * proximity. Returns true if that ratio exceeds {@link #maxDistanceShareFactor}, i.e. the
@@ -301,19 +320,22 @@ public class AlternativeRoute extends AStarBidirection implements RoutingAlgorit
     }
 
     /**
-     * Check if a candidate path shares too many exact edges with any already-accepted alternative
-     * or with the reference route from a previous call (see {@link #REFERENCE_EDGES}). Both use the
-     * same metric and the same {@link #maxDistanceShareFactor} threshold. Returns true if the
-     * candidate should be rejected.
+     * Check if a candidate path shares too many exact edges (by their distance, using the
+     * {@link #maxDistanceShareFactor} threshold) with any already-accepted ALTERNATIVE. This keeps
+     * the returned alternatives distinct from each other.
+     * <p>
+     * Index 0 of {@code accepted} is the best path (the shortest/reference route) and is skipped on
+     * purpose: a candidate is allowed to overlap the reference route fully (e.g. a cooler route that
+     * shadows the shortest route). Only similarity between alternatives is rejected.
+     * Returns true if the candidate should be rejected.
      */
     private boolean isTooSimilarByDistance(Path candidate, List<AlternativeInfo> accepted) {
         EdgeSet candidateSet = toEdgeSet(candidate);
-        for (AlternativeInfo alt : accepted) {
-            if (isTooSimilar(candidateSet, toEdgeSet(alt.getPath())))
+        // start at 1 to skip the best path at index 0 (the reference) - overlap with it is allowed
+        for (int i = 1; i < accepted.size(); i++) {
+            if (isTooSimilar(candidateSet, toEdgeSet(accepted.get(i).getPath())))
                 return true;
         }
-        if (referenceEdgeSet != null && isTooSimilar(candidateSet, referenceEdgeSet))
-            return true;
         return false;
     }
 
@@ -325,18 +347,16 @@ public class AlternativeRoute extends AStarBidirection implements RoutingAlgorit
                 minPlateauFactor, -0.2);
 
         // The best path is seeded into the list before the SPT loop (as bestAlt) and is therefore
-        // exempt from every in-loop filter (steps 5 and 6). Candidates found inside the loop are
-        // already filtered there, so only index 0 (the best path) can reach this point in violation
-        // of a bound. Apply the same two filters to it here so a best path that is too similar to the
-        // reference route, or that violates the EV threshold, is dropped just like the alternatives.
+        // exempt from the in-loop filters (steps 5b and 6). Only index 0 can reach this point in
+        // violation of a bound, so apply those two checks to it here:
+        //   - drop it if it is the reference route again (identical base-graph edge set), and
+        //   - drop it if it violates the EV threshold.
+        // The inter-alternative share filter (step 5) is NOT applied to the best path: partial
+        // overlap with the reference route is allowed.
         if (!alternatives.isEmpty()) {
             Path best = alternatives.get(0).getPath();
-            boolean dropBest = false;
-            if (maxDistanceShareFactor > 0 && maxDistanceShareFactor < 1
-                    && referenceEdgeSet != null && isTooSimilar(toEdgeSet(best), referenceEdgeSet))
-                dropBest = true;
-            if (evFilter != null && failsEvThreshold(best))
-                dropBest = true;
+            boolean dropBest = isSameAsReference(best)
+                    || (evFilter != null && failsEvThreshold(best));
             if (dropBest)
                 alternatives.remove(0);
         }
@@ -564,13 +584,20 @@ public class AlternativeRoute extends AStarBidirection implements RoutingAlgorit
                         }
 
                         // (5) Exact-edge share filtering: reject if path shares too many of the exact
-                        // same edges (measured by their distance) with any already-accepted alternative
-                        // or with the reference route from a previous call (alternative_route.reference_edges).
-                        // Both use the same maxDistanceShareFactor threshold.
+                        // same edges (measured by their distance) with any already-accepted
+                        // alternative, using the maxDistanceShareFactor threshold. Overlap with the
+                        // best/reference route (index 0) is intentionally allowed.
                         if (maxDistanceShareFactor > 0 && maxDistanceShareFactor < 1) {
                             if (isTooSimilarByDistance(path, alternatives)) {
-                                return true;  // skip this alternative, too similar to an accepted one or the reference route
+                                return true;  // skip this alternative, too similar to an accepted alternative
                             }
+                        }
+
+                        // (5b) Reference-identity filtering: reject only if this candidate is the
+                        // reference (shortest) route again - identical base-graph edge set. Any
+                        // amount of partial overlap with the reference is allowed.
+                        if (isSameAsReference(path)) {
+                            return true;  // skip this alternative, it is the reference route itself
                         }
 
                         // (6) EV threshold filtering: reject if the distance-weighted average of the
